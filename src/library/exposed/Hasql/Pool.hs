@@ -21,6 +21,7 @@ import Hasql.Pool.Observation
 import Hasql.Pool.Prelude
 import Hasql.Pool.SessionErrorDestructors qualified as ErrorsDestruction
 import Hasql.Session qualified as Session
+import qualified UnliftIO as Unlift
 
 -- | A connection tagged with metadata.
 data Entry = Entry
@@ -252,3 +253,121 @@ data UsageError
   deriving (Show, Eq)
 
 instance Exception UsageError
+
+-- |
+-- Use a connection from the pool to run some actions on the database,
+-- and return the connection to the pool, when finished.
+--
+withConn ::
+  forall m a.
+  Unlift.MonadUnliftIO m =>
+  Pool ->
+  (Connection -> m a) ->
+  m (Either UsageError a)
+withConn Pool {..} action = do
+  timeout <- liftIO $ do
+    delay <- registerDelay poolAcquisitionTimeout
+    return $ readTVar delay
+  join . liftIO . atomically $ do
+    reuseVar <- readTVar poolReuseVar
+    asum
+      [ readTQueue poolConnectionQueue <&> onConn reuseVar,
+        do
+          capVal <- readTVar poolCapacity
+          if capVal > 0
+            then do
+              writeTVar poolCapacity $! pred capVal
+              return $ onNewConn reuseVar
+            else retry,
+        do
+          timedOut <- timeout
+          if timedOut
+            then return . return . Left $ AcquisitionTimeoutUsageError
+            else retry
+      ]
+  where
+    onNewConn :: TVar Bool -> m (Either UsageError a)
+    onNewConn reuseVar = do
+      settings <- liftIO poolFetchConnectionSettings
+      now <- liftIO getMonotonicTimeNSec
+      id <- liftIO Uuid.nextRandom
+      liftIO $ poolObserver (ConnectionObservation id ConnectingConnectionStatus)
+      liftIO (Connection.acquire settings) >>= \case
+        Left connErr -> liftIO $ do
+          poolObserver (ConnectionObservation id (TerminatedConnectionStatus (NetworkErrorConnectionTerminationReason (fmap (Text.decodeUtf8With Text.lenientDecode) connErr))))
+          atomically $ modifyTVar' poolCapacity succ
+          return $ Left $ ConnectionUsageError connErr
+        Right connection -> do
+          Session.run poolInitSession connection >>= \case
+            Left err -> do
+              Connection.release connection
+              ErrorsDestruction.reset
+                ( \details -> do
+                    poolObserver (ConnectionObservation id (TerminatedConnectionStatus (NetworkErrorConnectionTerminationReason (fmap (Text.decodeUtf8With Text.lenientDecode) details))))
+                )
+                (poolObserver (ConnectionObservation id (TerminatedConnectionStatus (InitializationErrorTerminationReason err))))
+                err
+              return $ Left $ SessionUsageError err
+            Right () -> do
+              poolObserver (ConnectionObservation id (ReadyForUseConnectionStatus EstablishedConnectionReadyForUseReason))
+              onLiveConn reuseVar (Entry connection now now id)
+
+    onConn :: TVar Bool -> Entry -> m (Either UsageError a)
+    onConn reuseVar entry = do
+      now <- liftIO getMonotonicTimeNSec
+      if entryIsAged poolMaxLifetime now entry
+        then do
+          liftIO $ Connection.release (entryConnection entry)
+          liftIO $ poolObserver (ConnectionObservation (entryId entry) (TerminatedConnectionStatus AgingConnectionTerminationReason))
+          onNewConn reuseVar
+        else
+          if entryIsIdle poolMaxIdletime now entry
+            then do
+              liftIO $ Connection.release (entryConnection entry)
+              liftIO $ poolObserver (ConnectionObservation (entryId entry) (TerminatedConnectionStatus IdlenessConnectionTerminationReason))
+              onNewConn reuseVar
+            else do
+              onLiveConn reuseVar entry {entryUseTimeNSec = now}
+
+    onLiveConn :: TVar Bool -> Entry -> m (Either UsageError a)
+    onLiveConn reuseVar entry = do
+      liftIO $ poolObserver (ConnectionObservation (entryId entry) InUseConnectionStatus)
+      actionResult <-
+        Unlift.catch (action (entryConnection entry)) $ \(err :: SomeException) -> liftIO $ do
+          Connection.release (entryConnection entry)
+          liftIO $ atomically $ modifyTVar' poolCapacity succ
+      let pingSql = Session.sql "/* ping */ select 1::bigint"
+      sessRes <- liftIO $ try @SomeException (Session.run pingSql (entryConnection entry))
+
+      liftIO $ case sessRes of
+        Left exc -> do
+          returnConn
+          throwIO exc
+        Right (Left err) ->
+          ErrorsDestruction.reset
+            ( \details -> do
+                Connection.release (entryConnection entry)
+                atomically $ modifyTVar' poolCapacity succ
+                poolObserver (ConnectionObservation (entryId entry) (TerminatedConnectionStatus (NetworkErrorConnectionTerminationReason (fmap (Text.decodeUtf8With Text.lenientDecode) details))))
+                return $ Left $ SessionUsageError err
+            )
+            ( do
+                returnConn
+                poolObserver (ConnectionObservation (entryId entry) (ReadyForUseConnectionStatus (SessionFailedConnectionReadyForUseReason err)))
+                return $ Left $ SessionUsageError err
+            )
+            err
+        Right (Right res) -> do
+          returnConn
+          poolObserver (ConnectionObservation (entryId entry) (ReadyForUseConnectionStatus SessionSucceededConnectionReadyForUseReason))
+          return $ Right actionResult
+      where
+        returnConn =
+          join . atomically $ do
+            reuse <- readTVar reuseVar
+            if reuse
+              then writeTQueue poolConnectionQueue entry $> return ()
+              else return $ do
+                Connection.release (entryConnection entry)
+                atomically $ modifyTVar' poolCapacity succ
+                poolObserver (ConnectionObservation (entryId entry) (TerminatedConnectionStatus ReleaseConnectionTerminationReason))
