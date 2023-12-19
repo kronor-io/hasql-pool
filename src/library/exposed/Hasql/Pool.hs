@@ -3,6 +3,7 @@ module Hasql.Pool
     Pool,
     acquire,
     use,
+    withConn,
     release,
 
     -- * Errors
@@ -298,8 +299,8 @@ withConn Pool {..} action = do
           atomically $ modifyTVar' poolCapacity succ
           return $ Left $ ConnectionUsageError connErr
         Right connection -> do
-          Session.run poolInitSession connection >>= \case
-            Left err -> do
+          liftIO (Session.run poolInitSession connection) >>= \case
+            Left err -> liftIO $ do
               Connection.release connection
               ErrorsDestruction.reset
                 ( \details -> do
@@ -309,7 +310,7 @@ withConn Pool {..} action = do
                 err
               return $ Left $ SessionUsageError err
             Right () -> do
-              poolObserver (ConnectionObservation id (ReadyForUseConnectionStatus EstablishedConnectionReadyForUseReason))
+              liftIO $ poolObserver (ConnectionObservation id (ReadyForUseConnectionStatus EstablishedConnectionReadyForUseReason))
               onLiveConn reuseVar (Entry connection now now id)
 
     onConn :: TVar Bool -> Entry -> m (Either UsageError a)
@@ -335,7 +336,8 @@ withConn Pool {..} action = do
       actionResult <-
         Unlift.catch (action (entryConnection entry)) $ \(err :: SomeException) -> liftIO $ do
           Connection.release (entryConnection entry)
-          liftIO $ atomically $ modifyTVar' poolCapacity succ
+          atomically $ modifyTVar' poolCapacity succ
+          throwIO err
       let pingSql = Session.sql "/* ping */ select 1::bigint"
       sessRes <- liftIO $ try @SomeException (Session.run pingSql (entryConnection entry))
 
